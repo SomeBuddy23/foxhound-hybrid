@@ -29,6 +29,8 @@ param(
     [ValidateSet('off', 'dlaa', 'quality', 'balanced', 'performance')][string]$Dlss = 'balanced',
     # DLSS Frame Generation (RTX 40 or later, hardware-accelerated GPU scheduling on); needs DLSS.
     [switch]$FrameGen,
+    # Enable the adapted per-wave face-relocation shader; heat haze remains skipped.
+    [switch]$FaceMeshFix,
     # Frames begin every 1/Fps s whatever the title asks (it asks 1/30); the frame time is the layer's limit.
     [ValidateRange(1, 1000)][int]$Fps = 0,
     [switch]$PrepareOnly,
@@ -73,6 +75,10 @@ $settings = @{
     VICTORY_LEAVE_OUT = '02384a60fda6f2d0,731a39171b568298'
     # Pipelines the title makes are written down, so `victory warm` can make them ahead
     VICTORY_PIPELINE_BOOK = '1'
+}
+if ($FaceMeshFix) {
+    $settings.VICTORY_LEAVE_OUT = '731a39171b568298'
+    Write-Host 'Face-mesh relocation enabled; heat haze remains skipped.'
 }
 if (-not $SeriesS) {
     if ($Res -eq '1440') { $settings.VICTORY_NATIVE_1440P = '1' }
