@@ -477,7 +477,7 @@ impl Memory {
         }
         for page in release {
             self.release(page);
-            crate::watch::owner_wrote(self.entry(page) as usize, 8);
+            crate::watch::wrote(self.entry(page) as usize, 8);
         }
         self.stats.gone += 1;
     }
