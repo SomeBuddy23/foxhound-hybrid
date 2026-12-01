@@ -66,7 +66,7 @@
 //! shortcut: pages a list does not name are looked at again in turn, over
 //! [`SWEEP`] frames.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use victory_shader::emit::{MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY};
@@ -106,6 +106,8 @@ const BACK: u64 = 256 << 10;
 /// pages there are in the first seconds (run light-4).
 const FAULTS: usize = 128;
 const FAULTS_ALL: usize = 2048;
+/// Conservative default for recycled fault pages on an 8 GiB laptop GPU.
+const FAULT_MB: u64 = 256;
 /// Frames over which every page is looked at once.
 const SWEEP: usize = 128;
 
@@ -143,6 +145,50 @@ struct Packed {
     header: u64,
 }
 
+/// Faulted pages still held in arenas. Released pages leave stale order entries.
+#[derive(Default)]
+struct Faults {
+    live: HashSet<u64>,
+    order: VecDeque<u64>,
+}
+
+impl Faults {
+    fn add(&mut self, page: u64) {
+        if self.live.insert(page) { self.order.push_back(page); }
+    }
+    fn forgot(&mut self, page: u64) { self.live.remove(&page); }
+    fn len(&self) -> usize { self.live.len() }
+
+    fn retire(&mut self, limit: usize, mut protected: impl FnMut(u64) -> bool) -> Vec<u64> {
+        let mut gone = Vec::new();
+        for _ in 0..self.order.len() {
+            if self.live.len() <= limit { break; }
+            let Some(page) = self.order.pop_front() else { break };
+            if !self.live.contains(&page) { continue; }
+            if protected(page) { self.order.push_back(page); }
+            else { self.live.remove(&page); gone.push(page); }
+        }
+        gone
+    }
+}
+
+fn fault_pages(value: Option<&str>) -> usize {
+    let mb = value.and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&n| n > 0).unwrap_or(FAULT_MB);
+    (mb.saturating_mul(1 << 20) / PAGE) as usize
+}
+fn recycle_faults(value: Option<&str>) -> bool {
+    value.is_none_or(|v| v.trim() != "0")
+}
+fn fault_limit() -> usize {
+    static LIMIT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| fault_pages(std::env::var("VICTORY_RT_FAULT_MB").ok().as_deref()))
+}
+fn fault_recycle() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| recycle_faults(std::env::var("VICTORY_RT_FAULT_KEEP").ok().as_deref()))
+}
+
 struct Memory {
     /// The CPU's entries (number, offset), and the copy shaders read.
     directory: (*mut u32, Arc<Shadow>),
@@ -169,8 +215,8 @@ struct Memory {
     free: Vec<(usize, usize)>,
     /// Copies of title buffers the builder may store in.
     open: std::collections::HashSet<usize>,
-    /// Pages taken from faults.
-    faulted: usize,
+    /// Pages still held after a fault.
+    fault_held: Faults,
     /// Per host view heap (by address): the first slot of its run, and how
     /// many copies have their view there.
     heaps: HashMap<usize, (u32, u32)>,
@@ -249,7 +295,7 @@ impl Memory {
             packed_sweep: 0,
             free: Vec::new(),
             open: Default::default(),
-            faulted: 0,
+            fault_held: Faults::default(),
             heaps: HashMap::new(),
             frame: u64::MAX,
             refused: Default::default(),
@@ -409,21 +455,45 @@ impl Memory {
         fill(self.entry(page), copy, at as u64 - self.copies[copy].span().0);
     }
 
+    /// Give a page's arena place back and clear its directory entry.
+    fn release(&mut self, page: u64) {
+        self.fault_held.forgot(page);
+        let Some(held) = self.pages.remove(&page) else { return };
+        self.free.push((held.copy, held.at));
+        // SAFETY: an entry of the directory, under the mutex.
+        unsafe { self.entry(page).write_volatile(0) };
+    }
+
     /// The packed structure at `address` is gone: the pages it alone had are
     /// given back.
     fn gone(&mut self, address: u64) {
         let Some(packed) = self.packed.remove(&address) else { return };
+        let mut release = Vec::new();
         for page in address / PAGE..=(address + packed.len - 1) / PAGE {
-            let Some(held) = self.pages.get_mut(&page) else { continue };
-            held.owners = held.owners.saturating_sub(1);
-            if held.owners == 0 && held.theirs {
-                self.free.push((held.copy, held.at));
-                self.pages.remove(&page);
-                // SAFETY: an entry of the directory, under the mutex.
-                unsafe { self.entry(page).write_volatile(0) };
+            if let Some(held) = self.pages.get_mut(&page) {
+                held.owners = held.owners.saturating_sub(1);
+                if held.owners == 0 && held.theirs { release.push(page); }
             }
         }
+        for page in release {
+            self.release(page);
+            crate::watch::owner_wrote(self.entry(page) as usize, 8);
+        }
         self.stats.gone += 1;
+    }
+
+    /// Keep faulted pages that belong to structures or were recently accessed.
+    fn retire_faults(&mut self) {
+        let frame = self.frame;
+        let pages = &self.pages;
+        let gone = self.fault_held.retire(fault_limit(), |page| {
+            pages.get(&page).is_some_and(|held| {
+                held.owners != 0 || held.theirs
+                    || held.born.saturating_add(YOUNG) >= frame
+                    || held.looked.saturating_add(YOUNG) >= frame
+            })
+        });
+        for page in gone { self.release(page); }
     }
 
     /// Whether the packed structure at `address` is still in title memory.
@@ -675,13 +745,17 @@ impl Memory {
         }
         pages.sort_unstable();
         let mut made = 0;
+        let limit = if fault_recycle() { fault_limit() } else { FAULTS_ALL };
         for &page in &pages {
-            if made < FAULTS && self.faulted < FAULTS_ALL && self.copy_of(page).is_none() && self.map(page) {
+            if made < FAULTS && self.fault_held.len() < limit
+                && self.copy_of(page).is_none() && self.map(page)
+            {
                 made += 1;
-                self.faulted += 1;
-                self.bring(page, page + 1);
+                if self.pages.contains_key(&page) { self.fault_held.add(page); }
             }
+            if self.pages.contains_key(&page) { self.bring(page, page + 1); }
         }
+        if fault_recycle() { self.retire_faults(); }
         self.stats.faults += pages.len() as u64;
         // Each is an access that read 0 or was dropped.
         static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -787,7 +861,7 @@ impl Memory {
             s.came[1],
             s.came[2],
             s.came[3],
-            self.faulted
+            self.fault_held.len()
         );
         self.stats.from = Some((now, self.frame));
     }
@@ -1300,5 +1374,38 @@ mod tests {
         assert_eq!(packed_len(header(0x8102_0007, 5)), None);
         assert_eq!(packed_len(header(0x8102_0006, 0)), None);
         assert_eq!(packed_len(header(0x8102_0006, 1 << 21)), None);
+    }
+}
+
+
+#[cfg(test)]
+mod fault_recycling_tests {
+    use super::*;
+
+    #[test]
+    fn fault_budget_defaults_to_256_mib_and_accepts_override() {
+        assert_eq!(fault_pages(None), 4096);
+        assert_eq!(fault_pages(Some(" 2 ")), 32);
+        assert_eq!(fault_pages(Some("0")), 4096);
+        assert_eq!(fault_pages(Some("invalid")), 4096);
+        assert!(recycle_faults(None));
+        assert!(recycle_faults(Some("1")));
+        assert!(!recycle_faults(Some(" 0 ")));
+    }
+
+    #[test]
+    fn oldest_idle_fault_pages_are_released_first() {
+        let mut held = Faults::default();
+        for page in 1..=4 { held.add(page); }
+        let gone = held.retire(2, |page| page == 2);
+        assert_eq!(gone, [1, 3]);
+        assert_eq!(held.len(), 2);
+        assert!(held.live.contains(&2) && held.live.contains(&4));
+        held.forgot(4);
+        held.add(5);
+        let gone = held.retire(1, |page| page == 5);
+        assert_eq!(gone, [2]);
+        assert_eq!(held.len(), 1);
+        assert!(held.live.contains(&5));
     }
 }
