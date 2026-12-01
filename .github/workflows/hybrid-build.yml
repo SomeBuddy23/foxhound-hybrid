@@ -3,7 +3,7 @@ name: Hybrid Windows Build
 on:
   workflow_dispatch:
   push:
-    branches: [Hybrid, Hybrid-facefix-test]
+    branches: [Hybrid]
 
 permissions:
   contents: read
